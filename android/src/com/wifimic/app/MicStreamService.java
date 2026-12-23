@@ -273,9 +273,9 @@ public class MicStreamService extends Service {
         Thread audioThread = null;
 
         try {
-            sock = DiscoveryClient.createWifiBoundTcpSocket(this);
+            sock = DiscoveryClient.connectTcp(this, host.ipAddress, host.controlPort, 4000, 9000);
             _activeSocket = sock;
-            sock.connect(new InetSocketAddress(host.ipAddress, host.controlPort), 4000);
+            sock.setTcpNoDelay(true);
             sock.setTcpNoDelay(true);
             sock.setSoTimeout(9000);
 

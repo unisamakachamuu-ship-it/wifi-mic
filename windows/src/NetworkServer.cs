@@ -264,6 +264,7 @@ namespace WiFiMic
                     {
                         byte[] reply = BuildHostBeacon();
                         _discoveryUdp.Send(reply, reply.Length, remote);
+                        Log("UDP probe from " + remote.Address);
                     }
                 }
                 catch

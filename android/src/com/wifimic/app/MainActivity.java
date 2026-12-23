@@ -337,9 +337,26 @@ public class MainActivity extends Activity implements MicStreamService.StatusLis
         _hostsList.removeAllViews();
         if (hosts.isEmpty()) {
             TextView tv = new TextView(this);
-            tv.setText("No PCs found automatically. Ensure WiFiMic.exe is running and click 'Allow Firewall' on PC, or tap 'Enter IP'.");
-            tv.setTextColor(Color.parseColor("#6B7280"));
+            String diag = DiscoveryClient.lastDiagnostic;
+            String msg = (diag != null && !diag.isEmpty())
+                    ? diag
+                    : "No PCs found automatically. Ensure WiFiMic.exe is running and click 'Allow Firewall' on PC, or tap 'Enter IP'.";
+            tv.setText(msg);
+            tv.setTextColor(DiscoveryClient.lastBlockedByVpn ? Color.parseColor("#B91C1C") : Color.parseColor("#6B7280"));
             _hostsList.addView(tv);
+
+            if (DiscoveryClient.lastBlockedByVpn || DiscoveryClient.isVpnActive(this)) {
+                Button btnVpn = new Button(this);
+                btnVpn.setText("Open VPN Settings (Enable Bypass LAN / Exclude WiFiMic)");
+                btnVpn.setOnClickListener(v -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_VPN_SETTINGS));
+                    } catch (Exception e) {
+                        startActivity(new Intent(Settings.ACTION_SETTINGS));
+                    }
+                });
+                _hostsList.addView(btnVpn);
+            }
             return;
         }
         for (DiscoveryClient.DiscoveredHost h : hosts) {
@@ -436,11 +453,20 @@ public class MainActivity extends Activity implements MicStreamService.StatusLis
                     startMicService();
                     Toast.makeText(this, "Paired with " + res.pcName + "! Auto-connect active.", Toast.LENGTH_LONG).show();
                 } else {
-                    new AlertDialog.Builder(this)
+                    AlertDialog.Builder dlg = new AlertDialog.Builder(this)
                             .setTitle("Pairing Failed")
                             .setMessage(res.message)
-                            .setPositiveButton("OK", null)
-                            .show();
+                            .setPositiveButton("OK", null);
+                    if (DiscoveryClient.lastBlockedByVpn || DiscoveryClient.isVpnActive(this)) {
+                        dlg.setNeutralButton("VPN Settings", (d, w) -> {
+                            try {
+                                startActivity(new Intent(Settings.ACTION_VPN_SETTINGS));
+                            } catch (Exception e) {
+                                startActivity(new Intent(Settings.ACTION_SETTINGS));
+                            }
+                        });
+                    }
+                    dlg.show();
                     scanForPcs();
                 }
             });

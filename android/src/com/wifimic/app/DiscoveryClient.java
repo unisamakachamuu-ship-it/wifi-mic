@@ -19,14 +19,21 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 public final class DiscoveryClient {
     public static final int DISCOVERY_PORT = 48520;
     public static final int CONTROL_PORT = 48521;
     public static final int AUDIO_PORT = 48522;
+
+    public static volatile String lastDiagnostic = "";
+    public static volatile boolean lastBlockedByVpn = false;
 
     public static final class DiscoveredHost {
         public final String pcId;
@@ -64,7 +71,7 @@ public final class DiscoveryClient {
 
     /**
      * Returns the underlying physical Wi-Fi Network (never a VPN tunnel),
-     * so sockets bound to it bypass any active VPN and stay on the local Wi-Fi LAN.
+     * so sockets bound to it bypass any active VPN when the VPN permits LAN bypass.
      */
     public static Network getWifiNetwork(Context ctx) {
         ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -124,48 +131,88 @@ public final class DiscoveryClient {
         if (wifi != null) {
             try {
                 wifi.bindSocket(sock);
-            } catch (Exception ignored) {}
+                lastBlockedByVpn = false;
+            } catch (Exception e) {
+                String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                if (msg.contains("EPERM") || msg.contains("Operation not permitted")) {
+                    lastBlockedByVpn = true;
+                }
+                lastDiagnostic = "UDP bindSocket error: " + msg;
+            }
         }
         return sock;
     }
 
-    public static Socket createWifiBoundTcpSocket(Context ctx) throws Exception {
+    /**
+     * Connects a TCP socket to (ip, port), trying Wi-Fi Network binding first (bypassing VPN),
+     * and falling back to an unbound socket if bindSocket fails (in case VPN excludes LAN routes).
+     */
+    public static Socket connectTcp(Context ctx, String ip, int port, int connectTimeoutMs, int soTimeoutMs) throws Exception {
         Network wifi = getWifiNetwork(ctx);
+        Exception firstErr = null;
+
         if (wifi != null) {
+            Socket boundSock = null;
             try {
-                Socket s = wifi.getSocketFactory().createSocket();
-                if (s != null) return s;
-            } catch (Exception ignored) {}
-            Socket s = new Socket();
-            try {
-                wifi.bindSocket(s);
-            } catch (Exception ignored) {}
-            return s;
+                boundSock = new Socket();
+                wifi.bindSocket(boundSock);
+                boundSock.connect(new InetSocketAddress(ip, port), connectTimeoutMs);
+                boundSock.setSoTimeout(soTimeoutMs);
+                lastBlockedByVpn = false;
+                return boundSock;
+            } catch (Exception e) {
+                firstErr = e;
+                String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                if (msg.contains("EPERM") || msg.contains("Operation not permitted")) {
+                    lastBlockedByVpn = true;
+                }
+                try { if (boundSock != null) boundSock.close(); } catch (Exception ignored) {}
+            }
         }
-        return new Socket();
+
+        // Fallback: unbound socket (works when VPN excludes private LAN subnets in routing table)
+        Socket plainSock = new Socket();
+        try {
+            plainSock.connect(new InetSocketAddress(ip, port), connectTimeoutMs);
+            plainSock.setSoTimeout(soTimeoutMs);
+            return plainSock;
+        } catch (Exception secondErr) {
+            try { plainSock.close(); } catch (Exception ignored) {}
+            if (firstErr != null) {
+                throw new Exception("Wi-Fi bound: " + firstErr.getMessage() + " | Fallback: " + secondErr.getMessage());
+            }
+            throw secondErr;
+        }
     }
 
     public static List<DiscoveredHost> scanHosts(Context ctx, String targetPcId, String preferredIp, int timeoutMs, boolean subnetScanIfEmpty) {
-        Map<String, DiscoveredHost> found = new LinkedHashMap<>();
+        Map<String, DiscoveredHost> found = Collections.synchronizedMap(new LinkedHashMap<String, DiscoveredHost>());
+        lastDiagnostic = "";
+        lastBlockedByVpn = false;
+
         String phoneId = Prefs.getPhoneId(ctx);
         String phoneName = Prefs.getPhoneName();
         String probe = "WMIC_PROBE\tv1\t" + phoneId + "\t" + phoneName + "\t" + (targetPcId == null || targetPcId.isEmpty() ? "*" : targetPcId);
         byte[] probeBytes = probe.getBytes(StandardCharsets.UTF_8);
 
-        // First try direct TCP INFO on preferredIp if available (super fast and immune to UDP broadcast drops)
+        // 1. Fast direct TCP INFO check on preferredIp if known
         if (preferredIp != null && !preferredIp.isEmpty()) {
             DiscoveredHost direct = queryTcpInfo(ctx, preferredIp, CONTROL_PORT, 900);
             if (direct != null) {
                 found.put(direct.pcId, direct);
                 if (targetPcId != null && targetPcId.equals(direct.pcId)) {
+                    lastDiagnostic = "Connected to " + direct.pcName + " via TCP";
                     return new ArrayList<>(found.values());
                 }
             }
         }
 
+        String localIp = getWifiIpv4(ctx);
+
+        // 2. UDP probe (subnet broadcast + 255.255.255.255 + subnet UDP sweep)
         try (DatagramSocket sock = createWifiBoundDatagramSocket(ctx)) {
             sock.setBroadcast(true);
-            sock.setSoTimeout(300);
+            sock.setSoTimeout(250);
 
             if (preferredIp != null && !preferredIp.isEmpty()) {
                 try {
@@ -173,7 +220,6 @@ public final class DiscoveryClient {
                 } catch (Exception ignored) {}
             }
 
-            String localIp = getWifiIpv4(ctx);
             if (localIp != null) {
                 int lastDot = localIp.lastIndexOf('.');
                 if (lastDot > 0) {
@@ -188,9 +234,9 @@ public final class DiscoveryClient {
                 sock.send(new DatagramPacket(probeBytes, probeBytes.length, InetAddress.getByName("255.255.255.255"), DISCOVERY_PORT));
             } catch (Exception ignored) {}
 
-            long deadline = System.currentTimeMillis() + timeoutMs;
+            long deadline = System.currentTimeMillis() + Math.min(timeoutMs, 1400);
             byte[] buf = new byte[1024];
-            boolean didSubnetScan = false;
+            boolean didUdpSubnet = false;
 
             while (System.currentTimeMillis() < deadline) {
                 try {
@@ -205,8 +251,8 @@ public final class DiscoveryClient {
                         }
                     }
                 } catch (Exception timeoutEx) {
-                    if (subnetScanIfEmpty && found.isEmpty() && !didSubnetScan && localIp != null) {
-                        didSubnetScan = true;
+                    if (subnetScanIfEmpty && found.isEmpty() && !didUdpSubnet && localIp != null) {
+                        didUdpSubnet = true;
                         int lastDot = localIp.lastIndexOf('.');
                         if (lastDot > 0) {
                             String prefix = localIp.substring(0, lastDot + 1);
@@ -221,7 +267,41 @@ public final class DiscoveryClient {
                     }
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            if (lastDiagnostic.isEmpty()) lastDiagnostic = "UDP error: " + e.getMessage();
+        }
+
+        // 3. Parallel TCP port 48521 scan fallback (works even if router drops all UDP)
+        if (found.isEmpty() && subnetScanIfEmpty && localIp != null) {
+            int lastDot = localIp.lastIndexOf('.');
+            if (lastDot > 0) {
+                String prefix = localIp.substring(0, lastDot + 1);
+                ExecutorService pool = Executors.newFixedThreadPool(32);
+                for (int i = 1; i <= 254; i++) {
+                    final String candidateIp = prefix + i;
+                    if (candidateIp.equals(localIp)) continue;
+                    pool.submit(() -> {
+                        if (targetPcId != null && !targetPcId.equals("*") && found.containsKey(targetPcId)) return;
+                        DiscoveredHost h = queryTcpInfo(ctx, candidateIp, CONTROL_PORT, 350);
+                        if (h != null) {
+                            found.put(h.pcId, h);
+                        }
+                    });
+                }
+                pool.shutdown();
+                try { pool.awaitTermination(3200, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+            }
+        }
+
+        if (found.isEmpty()) {
+            if (lastBlockedByVpn || (isVpnActive(ctx) && lastDiagnostic.contains("EPERM"))) {
+                lastDiagnostic = "Active VPN is blocking local LAN access (EPERM). Enable 'Bypass LAN' or exclude WiFiMic in your VPN app.";
+            } else if (lastDiagnostic.isEmpty()) {
+                lastDiagnostic = "Scanned " + (localIp != null ? localIp : "Wi-Fi") + " (UDP 48520 & TCP 48521): no WiFiMic PC answered.";
+            }
+        } else {
+            lastDiagnostic = "Found " + found.size() + " PC(s) on Wi-Fi";
+        }
 
         return new ArrayList<>(found.values());
     }
@@ -229,16 +309,19 @@ public final class DiscoveryClient {
     public static DiscoveredHost queryTcpInfo(Context ctx, String ip, int controlPort, int timeoutMs) {
         if (ip == null || ip.trim().isEmpty()) return null;
         String cleanIp = ip.trim();
-        try (Socket sock = createWifiBoundTcpSocket(ctx)) {
-            sock.connect(new InetSocketAddress(cleanIp, controlPort), timeoutMs);
-            sock.setSoTimeout(timeoutMs);
+        try (Socket sock = connectTcp(ctx, cleanIp, controlPort, timeoutMs, timeoutMs)) {
             PrintWriter out = new PrintWriter(new OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8), true);
             BufferedReader in = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
             out.print("INFO\n");
             out.flush();
             String resp = in.readLine();
             return parseHostBeacon(resp, cleanIp);
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            String msg = e.getMessage() != null ? e.getMessage() : "";
+            if (msg.contains("EPERM") || msg.contains("Operation not permitted")) {
+                lastBlockedByVpn = true;
+                lastDiagnostic = "TCP probe blocked by VPN (EPERM)";
+            }
             return null;
         }
     }
@@ -275,9 +358,7 @@ public final class DiscoveryClient {
     public static PairResult requestPair(Context ctx, String pcIp, int controlPort) {
         String phoneId = Prefs.getPhoneId(ctx);
         String phoneName = Prefs.getPhoneName();
-        try (Socket sock = createWifiBoundTcpSocket(ctx)) {
-            sock.connect(new InetSocketAddress(pcIp, controlPort), 5000);
-            sock.setSoTimeout(45000);
+        try (Socket sock = connectTcp(ctx, pcIp, controlPort, 5000, 45000)) {
             PrintWriter out = new PrintWriter(new OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8), true);
             BufferedReader in = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
 
@@ -299,7 +380,11 @@ public final class DiscoveryClient {
             }
             return new PairResult(false, "Unexpected response: " + resp, null, null, null);
         } catch (Exception e) {
-            return new PairResult(false, "Cannot reach " + pcIp + ":" + controlPort + " (" + e.getMessage() + "). Make sure you entered the PC's Wi-Fi IP and clicked 'Allow Firewall' on PC.", null, null, null);
+            String err = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            String hint = (lastBlockedByVpn || err.contains("EPERM"))
+                    ? "\n\nYour phone's VPN is blocking local LAN access. Turn on 'Bypass LAN' in your VPN app or exclude WiFiMic in Split Tunneling."
+                    : "\n\nVerify:\n1. Both phone & PC are on the same Wi-Fi\n2. You typed the PC's Wi-Fi IP shown at the bottom of WiFiMic.exe\n3. You clicked 'Allow Firewall' on PC";
+            return new PairResult(false, "Cannot reach " + pcIp + ":" + controlPort + "\n(" + err + ")" + hint, null, null, null);
         }
     }
 }
