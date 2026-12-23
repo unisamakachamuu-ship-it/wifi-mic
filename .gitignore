@@ -1,0 +1,5 @@
+android/build/
+android/debug.keystore
+tests/*.exe
+*.pdb
+*.user
