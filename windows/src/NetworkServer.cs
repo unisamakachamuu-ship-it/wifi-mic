@@ -52,6 +52,7 @@ namespace WiFiMic
         public Func<string, string, bool> ConfirmPairHandler { get; set; }
         public event Action StateChanged;
         public event Action PairedDevicesChanged;
+        public event Action<string> ActivityLogged;
 
         public ConnectedClientInfo ActiveClient
         {
@@ -99,57 +100,111 @@ namespace WiFiMic
             _audioRecvThread.Start();
         }
 
+        private void Log(string msg)
+        {
+            if (ActivityLogged != null) ActivityLogged(msg);
+        }
+
+        private class LanInterfaceInfo
+        {
+            public IPAddress Address;
+            public IPAddress Broadcast;
+            public string Name;
+            public int Score;
+        }
+
+        private static bool IsVirtualOrVpnAdapter(NetworkInterface ni, IPAddress ip)
+        {
+            string name = (ni.Name + " " + ni.Description).ToUpperInvariant();
+            if (name.Contains("VIRTUALBOX") || name.Contains("VMWARE") || name.Contains("HYPER-V") ||
+                name.Contains("VETHERNET") || name.Contains("LOOPBACK") || name.Contains("TAP-") ||
+                name.Contains("TUN") || name.Contains("WINTUN") || name.Contains("WIREGUARD") ||
+                name.Contains("OPENVPN") || name.Contains("NETMOD") || name.Contains("SING-BOX") ||
+                name.Contains("CLASH") || name.Contains("VPN") || name.Contains("TAILSCALE") ||
+                name.Contains("ZEROTIER") || name.Contains("DOCKER") || name.Contains("WSL"))
+                return true;
+
+            byte[] b = ip.GetAddressBytes();
+            if (b[0] == 169 && b[1] == 254) return true;
+            if (b[0] == 192 && b[1] == 168 && b[2] == 56) return true;
+            return false;
+        }
+
+        private static List<LanInterfaceInfo> GetLanInterfaces()
+        {
+            var list = new List<LanInterfaceInfo>();
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+
+                    var props = ni.GetIPProperties();
+                    bool hasGateway = props.GatewayAddresses != null && props.GatewayAddresses.Count > 0;
+                    foreach (var ua in props.UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        byte[] ipBytes = ua.Address.GetAddressBytes();
+                        if (ipBytes[0] == 169 && ipBytes[1] == 254) continue;
+
+                        bool virt = IsVirtualOrVpnAdapter(ni, ua.Address);
+                        int score = 0;
+                        if (!virt) score += 100;
+                        if (ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) score += 50;
+                        else if (ni.NetworkInterfaceType == NetworkInterfaceType.Ethernet && !virt) score += 30;
+                        if (hasGateway) score += 20;
+
+                        IPAddress bcast = IPAddress.Broadcast;
+                        if (ua.IPv4Mask != null)
+                        {
+                            byte[] maskBytes = ua.IPv4Mask.GetAddressBytes();
+                            byte[] bb = new byte[4];
+                            for (int i = 0; i < 4; i++) bb[i] = (byte)(ipBytes[i] | ~maskBytes[i]);
+                            bcast = new IPAddress(bb);
+                        }
+
+                        list.Add(new LanInterfaceInfo
+                        {
+                            Address = ua.Address,
+                            Broadcast = bcast,
+                            Name = ni.Name,
+                            Score = score
+                        });
+                    }
+                }
+            }
+            catch { }
+
+            list.Sort((a, b) => b.Score.CompareTo(a.Score));
+            return list;
+        }
+
+        public static string GetPreferredLanIpDisplay()
+        {
+            var list = GetLanInterfaces();
+            if (list.Count == 0) return "No active Wi-Fi/LAN";
+            var primary = new List<string>();
+            foreach (var item in list)
+            {
+                if (item.Score >= 100)
+                {
+                    primary.Add(item.Name + ": " + item.Address.ToString());
+                }
+            }
+            if (primary.Count > 0) return string.Join("  |  ", primary);
+            return list[0].Name + ": " + list[0].Address.ToString();
+        }
+
         public static List<string> GetLocalIPv4Addresses()
         {
             var ips = new List<string>();
-            try
+            foreach (var item in GetLanInterfaces())
             {
-                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
-                {
-                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-                    var props = ni.GetIPProperties();
-                    foreach (var ua in props.UnicastAddresses)
-                    {
-                        if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
-                        {
-                            ips.Add(ua.Address.ToString());
-                        }
-                    }
-                }
+                ips.Add(item.Address.ToString());
             }
-            catch { }
             return ips;
-        }
-
-        private List<IPEndPoint> GetBroadcastEndpoints()
-        {
-            var endpoints = new List<IPEndPoint>();
-            var seen = new HashSet<string>();
-            try
-            {
-                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
-                {
-                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-                    foreach (var ua in ni.GetIPProperties().UnicastAddresses)
-                    {
-                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork || ua.IPv4Mask == null) continue;
-                        byte[] ipBytes = ua.Address.GetAddressBytes();
-                        byte[] maskBytes = ua.IPv4Mask.GetAddressBytes();
-                        byte[] bcast = new byte[4];
-                        for (int i = 0; i < 4; i++)
-                            bcast[i] = (byte)(ipBytes[i] | ~maskBytes[i]);
-                        var addr = new IPAddress(bcast);
-                        if (seen.Add(addr.ToString()))
-                            endpoints.Add(new IPEndPoint(addr, DiscoveryPort));
-                    }
-                }
-            }
-            catch { }
-            if (seen.Add("255.255.255.255"))
-                endpoints.Add(new IPEndPoint(IPAddress.Broadcast, DiscoveryPort));
-            return endpoints;
         }
 
         private byte[] BuildHostBeacon()
@@ -169,9 +224,26 @@ namespace WiFiMic
                 try
                 {
                     byte[] payload = BuildHostBeacon();
-                    foreach (var ep in GetBroadcastEndpoints())
+                    var ifaces = GetLanInterfaces();
+                    bool sentPerIface = false;
+                    foreach (var iface in ifaces)
                     {
-                        try { _discoveryUdp.Send(payload, payload.Length, ep); } catch { }
+                        if (iface.Score < 100) continue;
+                        try
+                        {
+                            // Bind sender to Wi-Fi/LAN IP so Windows sends broadcast out LAN even when VPN is active
+                            using (var sender = new UdpClient(new IPEndPoint(iface.Address, 0)))
+                            {
+                                sender.EnableBroadcast = true;
+                                sender.Send(payload, payload.Length, new IPEndPoint(iface.Broadcast, DiscoveryPort));
+                                sentPerIface = true;
+                            }
+                        }
+                        catch { }
+                    }
+                    if (!sentPerIface)
+                    {
+                        try { _discoveryUdp.Send(payload, payload.Length, new IPEndPoint(IPAddress.Broadcast, DiscoveryPort)); } catch { }
                     }
                 }
                 catch { }
@@ -243,10 +315,19 @@ namespace WiFiMic
                     var parts = firstLine.Split('\t');
                     string cmd = parts[0];
 
+                    if (cmd == "INFO")
+                    {
+                        writer.WriteLine(string.Format("WMIC_HOST\tv1\t{0}\t{1}\t{2}\t{3}",
+                            _config.PcId, ConfigStore.Sanitize(_config.PcName), ControlPort, AudioPort));
+                        Log("Info probe from " + remoteIp);
+                        return;
+                    }
+
                     if (cmd == "PAIR_REQ" && parts.Length >= 3)
                     {
                         string phoneId = ConfigStore.Sanitize(parts[1]);
                         string phoneName = ConfigStore.Sanitize(parts[2]);
+                        Log("Pair request from " + phoneName + " (" + remoteIp + ")...");
 
                         bool allowed = false;
                         PairedDevice existing = null;
@@ -261,7 +342,7 @@ namespace WiFiMic
                         }
                         else if (ConfirmPairHandler != null)
                         {
-                            client.ReceiveTimeout = 35000;
+                            client.ReceiveTimeout = 45000;
                             allowed = ConfirmPairHandler(phoneId, phoneName);
                         }
 
@@ -292,10 +373,12 @@ namespace WiFiMic
                             if (PairedDevicesChanged != null) PairedDevicesChanged();
                             writer.WriteLine(string.Format("PAIR_OK\t{0}\t{1}\t{2}",
                                 _config.PcId, ConfigStore.Sanitize(_config.PcName), token));
+                            Log("Paired with " + phoneName + " (" + remoteIp + ")");
                         }
                         else
                         {
                             writer.WriteLine("PAIR_DENY");
+                            Log("Pair declined for " + phoneName);
                         }
                         return;
                     }
@@ -315,6 +398,7 @@ namespace WiFiMic
                         if (dev == null)
                         {
                             writer.WriteLine("AUTH_REVOKED");
+                            Log("Rejected unpaired device " + phoneName + " (" + remoteIp + ")");
                             return;
                         }
 
@@ -348,6 +432,7 @@ namespace WiFiMic
                         _audio.ClearBuffer();
                         writer.WriteLine(string.Format("AUTH_OK\t{0:x16}\t{1}\t{2}",
                             sessionId, AudioPort, AudioEngine.SampleRate));
+                        Log("Connected: " + phoneName + " (" + remoteIp + ")");
                         if (StateChanged != null) StateChanged();
 
                         string line;
@@ -397,6 +482,7 @@ namespace WiFiMic
                         }
                     }
                     _audio.ClearBuffer();
+                    Log("Phone disconnected");
                     if (StateChanged != null) StateChanged();
                 }
                 try { client.Close(); } catch { }
@@ -413,7 +499,6 @@ namespace WiFiMic
                 {
                     byte[] pkt = _audioUdp.Receive(ref remote);
                     if (pkt.Length != expectedLen) continue;
-                    // Check magic "WMIC"
                     if (pkt[0] != 0x57 || pkt[1] != 0x4D || pkt[2] != 0x49 || pkt[3] != 0x43) continue;
 
                     long activeSid = Interlocked.Read(ref _activeSessionId);
@@ -425,7 +510,6 @@ namespace WiFiMic
                     uint seq = ReadUInt32BE(pkt, 12);
                     if (_hasSeq)
                     {
-                        // Drop old out-of-order packets (handling wrap)
                         int diff = unchecked((int)(seq - _lastSeq));
                         if (diff <= 0 && diff > -1000) continue;
                     }

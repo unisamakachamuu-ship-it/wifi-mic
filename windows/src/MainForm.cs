@@ -50,6 +50,7 @@ namespace WiFiMic
         private CheckBox _chkStartMin;
         private Button _btnFirewall;
         private Label _lblHostInfo;
+        private Label _lblActivity;
 
         private System.Windows.Forms.Timer _uiTimer;
         private List<AudioDeviceInfo> _devices = new List<AudioDeviceInfo>();
@@ -68,6 +69,7 @@ namespace WiFiMic
             _server.ConfirmPairHandler = OnConfirmPair;
             _server.StateChanged += () => SafeBeginInvoke(UpdateConnectionUI);
             _server.PairedDevicesChanged += () => SafeBeginInvoke(RefreshPairedList);
+            _server.ActivityLogged += (msg) => SafeBeginInvoke(() => { if (_lblActivity != null) _lblActivity.Text = "Activity: " + msg; });
 
             RefreshAudioDevices();
             RefreshPairedList();
@@ -92,7 +94,7 @@ namespace WiFiMic
             Text = "WiFiMic - Wireless Phone Microphone";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
-            ClientSize = new Size(460, 585);
+            ClientSize = new Size(460, 610);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(245, 247, 250);
             Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
@@ -397,17 +399,27 @@ namespace WiFiMic
 
             y += 28;
 
-            var ips = NetworkServer.GetLocalIPv4Addresses();
-            string ipText = ips.Count > 0 ? string.Join(", ", ips) : "No active network";
+            string ipText = NetworkServer.GetPreferredLanIpDisplay();
             _lblHostInfo = new Label
             {
                 Location = new Point(x, y),
                 Size = new Size(w, 20),
-                Font = new Font("Segoe UI", 8.5f),
-                ForeColor = Color.FromArgb(95, 105, 120),
-                Text = string.Format("PC: {0}  |  IP: {1}  |  Ports: 48520-48522", _config.PcName, ipText)
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(30, 64, 175),
+                Text = string.Format("PC: {0}  |  {1}", _config.PcName, ipText)
             };
             Controls.Add(_lblHostInfo);
+
+            y += 20;
+            _lblActivity = new Label
+            {
+                Location = new Point(x, y),
+                Size = new Size(w, 18),
+                Font = new Font("Segoe UI", 8f),
+                ForeColor = Color.FromArgb(95, 105, 120),
+                Text = "Activity: Listening on UDP 48520/48522 & TCP 48521"
+            };
+            Controls.Add(_lblActivity);
 
             int ipRefreshTicks = 0;
             _uiTimer = new System.Windows.Forms.Timer { Interval = 50 };
@@ -418,9 +430,8 @@ namespace WiFiMic
                 if (ipRefreshTicks >= 100)
                 {
                     ipRefreshTicks = 0;
-                    var curIps = NetworkServer.GetLocalIPv4Addresses();
-                    string curIpText = curIps.Count > 0 ? string.Join(", ", curIps) : "No active network";
-                    string expected = string.Format("PC: {0}  |  IP: {1}  |  Ports: 48520-48522", _config.PcName, curIpText);
+                    string curIpText = NetworkServer.GetPreferredLanIpDisplay();
+                    string expected = string.Format("PC: {0}  |  {1}", _config.PcName, curIpText);
                     if (_lblHostInfo.Text != expected) _lblHostInfo.Text = expected;
                 }
             };
@@ -480,9 +491,16 @@ namespace WiFiMic
             var done = new ManualResetEvent(false);
             SafeBeginInvoke(() =>
             {
+                bool prevTopMost = TopMost;
                 try
                 {
                     RestoreFromTray();
+                    TopMost = true;
+                    BringToFront();
+                    Activate();
+                    _trayIcon.ShowBalloonTip(5000, "WiFiMic Pairing Request",
+                        phoneName + " wants to pair as your microphone.", ToolTipIcon.Info);
+
                     var dr = MessageBox.Show(this,
                         string.Format("Allow \"{0}\" to pair as your wireless Wi-Fi microphone?\n\nOnce paired, it will connect automatically whenever both devices are on the same Wi-Fi.", phoneName),
                         "WiFiMic Pairing Request",
@@ -490,9 +508,13 @@ namespace WiFiMic
                         MessageBoxIcon.Question);
                     result = (dr == DialogResult.Yes);
                 }
-                finally { done.Set(); }
+                finally
+                {
+                    TopMost = prevTopMost;
+                    done.Set();
+                }
             });
-            done.WaitOne(32000);
+            done.WaitOne(42000);
             return result;
         }
 
@@ -660,7 +682,11 @@ namespace WiFiMic
                 string exe = Application.ExecutablePath;
                 string args = string.Format(
                     "/c netsh advfirewall firewall delete rule name=\"WiFiMic\" >nul 2>&1 & " +
-                    "netsh advfirewall firewall add rule name=\"WiFiMic\" dir=in action=allow program=\"{0}\" enable=yes profile=any",
+                    "netsh advfirewall firewall delete rule name=\"WiFiMic-UDP\" >nul 2>&1 & " +
+                    "netsh advfirewall firewall delete rule name=\"WiFiMic-TCP\" >nul 2>&1 & " +
+                    "netsh advfirewall firewall add rule name=\"WiFiMic\" dir=in action=allow program=\"{0}\" enable=yes profile=any & " +
+                    "netsh advfirewall firewall add rule name=\"WiFiMic-UDP\" dir=in action=allow protocol=UDP localport=48520,48522 enable=yes profile=any & " +
+                    "netsh advfirewall firewall add rule name=\"WiFiMic-TCP\" dir=in action=allow protocol=TCP localport=48521 enable=yes profile=any",
                     exe);
                 var psi = new ProcessStartInfo("cmd.exe", args)
                 {
@@ -670,7 +696,7 @@ namespace WiFiMic
                 };
                 var p = Process.Start(psi);
                 if (p != null) p.WaitForExit(10000);
-                MessageBox.Show(this, "Windows Firewall rule added for WiFiMic.", "Firewall Updated", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, "Windows Firewall rules added for WiFiMic (UDP 48520, 48522 & TCP 48521).", "Firewall Updated", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {

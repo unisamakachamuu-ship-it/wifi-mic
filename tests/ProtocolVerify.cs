@@ -44,6 +44,18 @@ internal static class ProtocolVerify
                 Assert(resp.StartsWith("WMIC_HOST\tv1\ttestpc01\tTEST-PC\t48521\t48522"), "Unexpected discovery reply");
             }
 
+            // 1b. Test TCP INFO command (for VPN / UDP-blocked direct IP probe)
+            using (var tcp = new TcpClient("127.0.0.1", NetworkServer.ControlPort))
+            using (var stream = tcp.GetStream())
+            using (var w = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" })
+            using (var r = new StreamReader(stream, Encoding.UTF8))
+            {
+                w.WriteLine("INFO");
+                string infoLine = r.ReadLine();
+                Console.WriteLine("TCP INFO reply: " + infoLine);
+                Assert(infoLine != null && infoLine.StartsWith("WMIC_HOST\tv1\ttestpc01\tTEST-PC\t48521\t48522"), "Expected WMIC_HOST from TCP INFO");
+            }
+
             // 2. Test Denied Pairing
             using (var tcp = new TcpClient("127.0.0.1", NetworkServer.ControlPort))
             using (var stream = tcp.GetStream())

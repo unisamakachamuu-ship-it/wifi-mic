@@ -268,11 +268,13 @@ public class MicStreamService extends Service {
         String phoneName = Prefs.getPhoneName();
         String token = Prefs.getPairToken(this);
 
-        Socket sock = new Socket();
-        _activeSocket = sock;
+        Socket sock = null;
+        _activeSocket = null;
         Thread audioThread = null;
 
         try {
+            sock = DiscoveryClient.createWifiBoundTcpSocket(this);
+            _activeSocket = sock;
             sock.connect(new InetSocketAddress(host.ipAddress, host.controlPort), 4000);
             sock.setTcpNoDelay(true);
             sock.setSoTimeout(9000);
@@ -347,7 +349,7 @@ public class MicStreamService extends Service {
         } finally {
             _sessionActive = false;
             _pcMuted = false;
-            try { sock.close(); } catch (Exception ignored) {}
+            if (sock != null) { try { sock.close(); } catch (Exception ignored) {} }
             _activeSocket = null;
             if (audioThread != null) {
                 try { audioThread.join(600); } catch (Exception ignored) {}
@@ -375,7 +377,7 @@ public class MicStreamService extends Service {
             }
             if (recorder.getState() != AudioRecord.STATE_INITIALIZED) return;
 
-            udp = new DatagramSocket();
+            udp = DiscoveryClient.createWifiBoundDatagramSocket(this);
             InetAddress addr = InetAddress.getByName(pcIp);
             byte[] packetBuf = new byte[16 + FRAME_BYTES];
             byte[] pcmBuf = new byte[FRAME_BYTES];

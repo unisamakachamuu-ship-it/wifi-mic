@@ -62,32 +62,87 @@ public final class DiscoveryClient {
 
     private DiscoveryClient() {}
 
-    public static boolean isWifiConnected(Context ctx) {
+    /**
+     * Returns the underlying physical Wi-Fi Network (never a VPN tunnel),
+     * so sockets bound to it bypass any active VPN and stay on the local Wi-Fi LAN.
+     */
+    public static Network getWifiNetwork(Context ctx) {
+        ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return null;
+
+        Network fallback = null;
+        for (Network net : cm.getAllNetworks()) {
+            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            if (caps == null) continue;
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                    return net;
+                }
+                fallback = net;
+            }
+        }
+        return fallback;
+    }
+
+    public static boolean isVpnActive(Context ctx) {
         ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) return false;
-        Network active = cm.getActiveNetwork();
-        if (active == null) return false;
-        NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-        return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        for (Network net : cm.getAllNetworks()) {
+            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean isWifiConnected(Context ctx) {
+        return getWifiNetwork(ctx) != null;
     }
 
     public static String getWifiIpv4(Context ctx) {
         ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) return null;
-        for (Network net : cm.getAllNetworks()) {
-            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                LinkProperties lp = cm.getLinkProperties(net);
-                if (lp != null) {
-                    for (LinkAddress la : lp.getLinkAddresses()) {
-                        if (la.getAddress() instanceof Inet4Address) {
-                            return la.getAddress().getHostAddress();
-                        }
+        Network wifi = getWifiNetwork(ctx);
+        if (wifi != null) {
+            LinkProperties lp = cm.getLinkProperties(wifi);
+            if (lp != null) {
+                for (LinkAddress la : lp.getLinkAddresses()) {
+                    if (la.getAddress() instanceof Inet4Address) {
+                        return la.getAddress().getHostAddress();
                     }
                 }
             }
         }
         return null;
+    }
+
+    public static DatagramSocket createWifiBoundDatagramSocket(Context ctx) throws Exception {
+        DatagramSocket sock = new DatagramSocket();
+        Network wifi = getWifiNetwork(ctx);
+        if (wifi != null) {
+            try {
+                wifi.bindSocket(sock);
+            } catch (Exception ignored) {}
+        }
+        return sock;
+    }
+
+    public static Socket createWifiBoundTcpSocket(Context ctx) throws Exception {
+        Network wifi = getWifiNetwork(ctx);
+        if (wifi != null) {
+            try {
+                Socket s = wifi.getSocketFactory().createSocket();
+                if (s != null) return s;
+            } catch (Exception ignored) {}
+            Socket s = new Socket();
+            try {
+                wifi.bindSocket(s);
+            } catch (Exception ignored) {}
+            return s;
+        }
+        return new Socket();
     }
 
     public static List<DiscoveredHost> scanHosts(Context ctx, String targetPcId, String preferredIp, int timeoutMs, boolean subnetScanIfEmpty) {
@@ -97,19 +152,26 @@ public final class DiscoveryClient {
         String probe = "WMIC_PROBE\tv1\t" + phoneId + "\t" + phoneName + "\t" + (targetPcId == null || targetPcId.isEmpty() ? "*" : targetPcId);
         byte[] probeBytes = probe.getBytes(StandardCharsets.UTF_8);
 
-        try (DatagramSocket sock = new DatagramSocket()) {
+        // First try direct TCP INFO on preferredIp if available (super fast and immune to UDP broadcast drops)
+        if (preferredIp != null && !preferredIp.isEmpty()) {
+            DiscoveredHost direct = queryTcpInfo(ctx, preferredIp, CONTROL_PORT, 900);
+            if (direct != null) {
+                found.put(direct.pcId, direct);
+                if (targetPcId != null && targetPcId.equals(direct.pcId)) {
+                    return new ArrayList<>(found.values());
+                }
+            }
+        }
+
+        try (DatagramSocket sock = createWifiBoundDatagramSocket(ctx)) {
             sock.setBroadcast(true);
-            sock.setSoTimeout(350);
+            sock.setSoTimeout(300);
 
             if (preferredIp != null && !preferredIp.isEmpty()) {
                 try {
                     sock.send(new DatagramPacket(probeBytes, probeBytes.length, InetAddress.getByName(preferredIp), DISCOVERY_PORT));
                 } catch (Exception ignored) {}
             }
-
-            try {
-                sock.send(new DatagramPacket(probeBytes, probeBytes.length, InetAddress.getByName("255.255.255.255"), DISCOVERY_PORT));
-            } catch (Exception ignored) {}
 
             String localIp = getWifiIpv4(ctx);
             if (localIp != null) {
@@ -121,6 +183,10 @@ public final class DiscoveryClient {
                     } catch (Exception ignored) {}
                 }
             }
+
+            try {
+                sock.send(new DatagramPacket(probeBytes, probeBytes.length, InetAddress.getByName("255.255.255.255"), DISCOVERY_PORT));
+            } catch (Exception ignored) {}
 
             long deadline = System.currentTimeMillis() + timeoutMs;
             byte[] buf = new byte[1024];
@@ -160,9 +226,29 @@ public final class DiscoveryClient {
         return new ArrayList<>(found.values());
     }
 
+    public static DiscoveredHost queryTcpInfo(Context ctx, String ip, int controlPort, int timeoutMs) {
+        if (ip == null || ip.trim().isEmpty()) return null;
+        String cleanIp = ip.trim();
+        try (Socket sock = createWifiBoundTcpSocket(ctx)) {
+            sock.connect(new InetSocketAddress(cleanIp, controlPort), timeoutMs);
+            sock.setSoTimeout(timeoutMs);
+            PrintWriter out = new PrintWriter(new OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8), true);
+            BufferedReader in = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+            out.print("INFO\n");
+            out.flush();
+            String resp = in.readLine();
+            return parseHostBeacon(resp, cleanIp);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     public static DiscoveredHost probeDirectIp(Context ctx, String ip) {
         if (ip == null || ip.trim().isEmpty()) return null;
         String cleanIp = ip.trim();
+        DiscoveredHost tcpHost = queryTcpInfo(ctx, cleanIp, CONTROL_PORT, 2000);
+        if (tcpHost != null) return tcpHost;
+
         List<DiscoveredHost> hosts = scanHosts(ctx, "*", cleanIp, 1200, false);
         for (DiscoveredHost h : hosts) {
             if (cleanIp.equals(h.ipAddress)) return h;
@@ -189,9 +275,9 @@ public final class DiscoveryClient {
     public static PairResult requestPair(Context ctx, String pcIp, int controlPort) {
         String phoneId = Prefs.getPhoneId(ctx);
         String phoneName = Prefs.getPhoneName();
-        try (Socket sock = new Socket()) {
-            sock.connect(new InetSocketAddress(pcIp, controlPort), 4000);
-            sock.setSoTimeout(35000);
+        try (Socket sock = createWifiBoundTcpSocket(ctx)) {
+            sock.connect(new InetSocketAddress(pcIp, controlPort), 5000);
+            sock.setSoTimeout(45000);
             PrintWriter out = new PrintWriter(new OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8), true);
             BufferedReader in = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
 
@@ -213,7 +299,7 @@ public final class DiscoveryClient {
             }
             return new PairResult(false, "Unexpected response: " + resp, null, null, null);
         } catch (Exception e) {
-            return new PairResult(false, "Cannot reach PC: " + e.getMessage(), null, null, null);
+            return new PairResult(false, "Cannot reach " + pcIp + ":" + controlPort + " (" + e.getMessage() + "). Make sure you entered the PC's Wi-Fi IP and clicked 'Allow Firewall' on PC.", null, null, null);
         }
     }
 }

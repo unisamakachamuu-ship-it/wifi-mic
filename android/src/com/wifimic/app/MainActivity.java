@@ -71,6 +71,7 @@ public class MainActivity extends Activity implements MicStreamService.StatusLis
         MicStreamService.addListener(this);
         refreshPermissionsUi();
         refreshPairingUi();
+        updateIdleSubtitle();
     }
 
     @Override
@@ -361,17 +362,42 @@ public class MainActivity extends Activity implements MicStreamService.StatusLis
         }
     }
 
+    private void updateIdleSubtitle() {
+        if (Prefs.isPaired(this)) return;
+        String wifiIp = DiscoveryClient.getWifiIpv4(this);
+        boolean vpn = DiscoveryClient.isVpnActive(this);
+        String ipInfo = wifiIp != null
+                ? ("Phone Wi-Fi IP: " + wifiIp + (vpn ? " (VPN active - LAN bypass enabled)" : ""))
+                : "Wi-Fi not connected";
+        _tvStatusTitle.setText("WiFiMic Setup");
+        _tvStatusSub.setText(ipInfo + "\nGrant permissions once and pair your PC. After that, WiFiMic auto-connects on the same Wi-Fi.");
+    }
+
     private void showManualIpDialog() {
         EditText input = new EditText(this);
-        input.setHint("e.g. 192.168.1.50");
+        String wifiIp = DiscoveryClient.getWifiIpv4(this);
+        if (wifiIp != null && wifiIp.contains(".")) {
+            input.setText(wifiIp.substring(0, wifiIp.lastIndexOf('.') + 1));
+            input.setSelection(input.getText().length());
+        }
+        input.setHint("e.g. 192.168.8.179");
         input.setInputType(InputType.TYPE_CLASS_TEXT);
         new AlertDialog.Builder(this)
-                .setTitle("Enter Windows PC IP")
-                .setMessage("Check the bottom of the WiFiMic window on your PC for its IP address.")
+                .setTitle("Enter Windows PC Wi-Fi IP")
+                .setMessage("Look at the bottom of WiFiMic on your PC for its Wi-Fi IP (not VPN/VirtualBox IP).")
                 .setView(input)
                 .setPositiveButton("Pair", (d, w) -> {
                     String ip = input.getText().toString().trim();
                     if (ip.isEmpty()) return;
+                    if (!hasMicPermission()) {
+                        Toast.makeText(this, "Please grant Microphone Access first.", Toast.LENGTH_SHORT).show();
+                        requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+                        return;
+                    }
+                    _hostsList.removeAllViews();
+                    TextView connecting = new TextView(this);
+                    connecting.setText("Connecting to " + ip + " (check Windows PC for pairing popup)...");
+                    _hostsList.addView(connecting);
                     new Thread(() -> {
                         DiscoveryClient.DiscoveredHost h = DiscoveryClient.probeDirectIp(this, ip);
                         if (h == null) {
@@ -410,7 +436,12 @@ public class MainActivity extends Activity implements MicStreamService.StatusLis
                     startMicService();
                     Toast.makeText(this, "Paired with " + res.pcName + "! Auto-connect active.", Toast.LENGTH_LONG).show();
                 } else {
-                    Toast.makeText(this, res.message, Toast.LENGTH_LONG).show();
+                    new AlertDialog.Builder(this)
+                            .setTitle("Pairing Failed")
+                            .setMessage(res.message)
+                            .setPositiveButton("OK", null)
+                            .show();
+                    scanForPcs();
                 }
             });
         }).start();
@@ -438,8 +469,7 @@ public class MainActivity extends Activity implements MicStreamService.StatusLis
                 _tvStatusSub.setText(status);
                 _btnMute.setText(muted ? "Unmute Mic" : "Mute Mic");
             } else {
-                _tvStatusTitle.setText("WiFiMic Setup");
-                _tvStatusSub.setText("Grant permissions once and pair your PC. After that, WiFiMic auto-connects on the same Wi-Fi without opening the app.");
+                updateIdleSubtitle();
             }
         });
     }
